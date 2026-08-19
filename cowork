@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Launch Claude Desktop (Chat / Cowork / Claude Code) in a container and render
+# it on the host's X display.
+#
+#   ./cowork build     rebuild the image
+#   ./cowork update    rebuild without cache, picking up a new claude-desktop
+#   ./cowork shell     open a shell in the container instead of the app
+#   ./cowork           run the app
+set -euo pipefail
+
+IMAGE="${COWORK_IMAGE:-claude-cowork:latest}"
+NAME="${COWORK_NAME:-claude-cowork}"
+STATE="${COWORK_STATE:-$HOME/.claude-cowork}"
+HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+die() { printf 'cowork: %s\n' "$*" >&2; exit 1; }
+
+build() {
+    local nocache=()
+    [[ "${1:-}" == "--no-cache" ]] && nocache=(--no-cache --pull)
+    docker build "${nocache[@]}" -t "$IMAGE" \
+        --build-arg "HOST_USER=$(id -un)" \
+        --build-arg "HOST_UID=$(id -u)" \
+        --build-arg "HOST_GID=$(id -g)" \
+        --build-arg "KVM_GID=$(getent group kvm    | cut -d: -f3)" \
+        --build-arg "VIDEO_GID=$(getent group video  | cut -d: -f3)" \
+        --build-arg "RENDER_GID=$(getent group render | cut -d: -f3)" \
+        "$HERE"
+}
+
+case "${1:-run}" in
+    build)  build; exit 0 ;;
+    update) build --no-cache; exit 0 ;;
+    shell)  shift; MODE=shell ;;
+    run)    shift || true; MODE=run ;;
+    *)      MODE=run ;;
+esac
+
+[[ -n "${DISPLAY:-}" ]] || die "DISPLAY is unset — run this from a graphical session."
+docker image inspect "$IMAGE" >/dev/null 2>&1 || { echo "cowork: image missing, building..." >&2; build; }
+docker ps --format '{{.Names}}' | grep -qx "$NAME" && die "'$NAME' is already running (docker stop $NAME)."
+
+# By default the whole home directory is shared with the container, so the app
+# writes straight into ~/.config/Claude like a native install would. Point
+# COWORK_HOME at a private directory to give the container a home of its own,
+# and mount just the projects you want through COWORK_PROJECTS.
+[[ -n "${COWORK_HOME:-}" ]] && mkdir -p "$COWORK_HOME"
+mkdir -p "$STATE"
+chmod 700 "$STATE"
+
+# X11 access: hand the container a cookie scoped to this display, with the
+# hostname wildcarded so it validates under the container's own hostname.
+XAUTH="$STATE/Xauthority"
+rm -f "$XAUTH"; touch "$XAUTH"
+if ! xauth nlist "$DISPLAY" 2>/dev/null | sed -e 's/^..../ffff/' | xauth -f "$XAUTH" nmerge - 2>/dev/null \
+   || [[ ! -s "$XAUTH" ]]; then
+    die "could not read an X cookie for $DISPLAY. Check XAUTHORITY, or set COWORK_XHOST=1 to use 'xhost +local:' instead."
+fi
+
+opts=(
+    --rm --init
+    --name "$NAME"
+    --hostname claude-cowork
+    --shm-size="${COWORK_SHM:-2g}"
+    -e DISPLAY="$DISPLAY"
+    -e XAUTHORITY=/tmp/.cowork.xauth
+    -e TZ="$(cat /etc/timezone 2>/dev/null || echo UTC)"
+    -v "$XAUTH:/tmp/.cowork.xauth:ro"
+    -v /tmp/.X11-unix:/tmp/.X11-unix:rw
+    -v /etc/localtime:/etc/localtime:ro
+    -v "${COWORK_HOME:-$HOME}:$HOME"
+)
+
+# The host's real GNOME login keyring lives here and is password-protected.
+# The container runs its own empty-password keyring for Electron's safeStorage,
+# so shadow the directory rather than letting the two collide.
+mkdir -p "$STATE/keyrings"
+opts+=(-v "$STATE/keyrings:$HOME/.local/share/keyrings")
+
+# Supplementary groups for /dev/kvm and /dev/dri, by host GID.
+for g in kvm video render; do
+    gid="$(getent group "$g" | cut -d: -f3)"
+    [[ -n "$gid" ]] && opts+=(--group-add "$gid")
+done
+
+# GPU rendering. This host's X server renders through NVIDIA, so plain /dev/dri
+# passthrough only gets llvmpipe; the container needs the matching driver
+# userspace, which nvidia-container-toolkit injects. "graphics,display" are the
+# capabilities that matter here — the default utility,compute set has no GL.
+GPU="${COWORK_GPU:-auto}"
+if [[ "$GPU" != "off" ]]; then
+    if docker info --format '{{println .Runtimes}}' 2>/dev/null | grep -qw nvidia \
+       && nvidia-smi -L >/dev/null 2>&1; then
+        opts+=(--gpus all
+               -e NVIDIA_VISIBLE_DEVICES=all
+               -e NVIDIA_DRIVER_CAPABILITIES=graphics,display,compute,utility)
+    elif [[ "$GPU" == "on" ]]; then
+        echo "cowork: COWORK_GPU=on but no usable NVIDIA runtime found." >&2
+    fi
+    [[ -d /dev/dri ]] && opts+=(--device /dev/dri)
+fi
+# Cowork runs agent sessions in a VM; without KVM that is software-emulated.
+[[ -e /dev/kvm ]] && opts+=(--device /dev/kvm) || echo "cowork: /dev/kvm missing — the Cowork sandbox will be slow." >&2
+# virtiofsd shares the project directory into that VM.
+[[ -e /dev/fuse ]] && opts+=(--device /dev/fuse)
+
+# Audio, if the host runs PulseAudio/PipeWire.
+PULSE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pulse/native"
+[[ -S "$PULSE" ]] && opts+=(-v "$PULSE:/tmp/pulse-native" -e PULSE_SERVER=unix:/tmp/pulse-native)
+
+# Extra project directories outside $HOME, mounted at the same path so any
+# path the app prints also means something on the host.
+for d in ${COWORK_PROJECTS:-}; do
+    [[ -d "$d" ]] && opts+=(-v "$d:$d")
+done
+
+# Extra mounts: COWORK_MOUNTS="/data:/data /srv:/srv:ro"
+for m in ${COWORK_MOUNTS:-}; do opts+=(-v "$m"); done
+
+# virtiofsd may need to mount inside the container.
+[[ "${COWORK_PRIVILEGED_FS:-0}" == "1" ]] && opts+=(--cap-add SYS_ADMIN --security-opt apparmor=unconfined)
+# Docker's default seccomp profile blocks the namespace calls Chromium's zygote
+# makes, which kills the app on startup. Relaxing seccomp keeps Chromium's own
+# sandbox working; COWORK_SECCOMP_DEFAULT=1 restores the profile if you would
+# rather run with --no-sandbox instead.
+[[ "${COWORK_SECCOMP_DEFAULT:-0}" == "1" ]] || opts+=(--security-opt seccomp=unconfined)
+
+# The host system bus, for power/network state. Off by default: it exposes host
+# system services to the container.
+[[ "${COWORK_SYSTEM_DBUS:-0}" == "1" && -S /run/dbus/system_bus_socket ]] \
+    && opts+=(-v /run/dbus/system_bus_socket:/run/dbus/system_bus_socket)
+
+for v in COWORK_NO_SANDBOX COWORK_DISABLE_GPU COWORK_PASSWORD_STORE COWORK_ELECTRON_ARGS; do
+    [[ -n "${!v:-}" ]] && opts+=(-e "$v=${!v}")
+done
+
+if [[ "${COWORK_XHOST:-0}" == "1" ]]; then
+    xhost "+local:" >/dev/null
+    trap 'xhost -local: >/dev/null 2>&1 || true' EXIT
+fi
+
+cmd=()
+if [[ "$MODE" == "shell" ]]; then
+    opts+=(-it)
+    cmd=(shell)
+else
+    opts+=(-t)
+fi
+
+exec docker run "${opts[@]}" "$IMAGE" "${cmd[@]}" "$@"
